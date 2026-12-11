@@ -26,7 +26,7 @@ title_col, version_col = st.columns([5, 1])
 with title_col:
     st.title("🌍 MeteoOST")
 with version_col:
-    st.markdown('<div class="version-tag">Test 8</div>', unsafe_allow_html=True)
+    st.markdown('<div class="version-tag">Test 9</div>', unsafe_allow_html=True)
 
 st.markdown('<p class="intro">Großwetterlagen verstehen. Entwicklungen vergleichen. Muster finden.</p>', unsafe_allow_html=True)
 st.caption("Europa & Nordatlantik · ECMWF IFS · Offizielle ECMWF Open Data")
@@ -301,8 +301,8 @@ def load_spread_timeseries(run_date, selected_run, variable):
             ds.close()
 
 
-def make_fast_spread_map(lat, lon, values, title, unit):
-    """Fast raster-style spread map; pcolormesh avoids expensive contour generation."""
+def make_fast_spread_map(lat, lon, values, title, unit, vmax=None):
+    """Fast raster-style spread map with optional shared color scale."""
     fig = plt.figure(figsize=(9.2, 5.4), dpi=80)
     ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
     ax.set_extent(AREA, crs=ccrs.PlateCarree())
@@ -316,12 +316,141 @@ def make_fast_spread_map(lat, lon, values, title, unit):
     grid.right_labels = False
 
     x, y = np.meshgrid(lon, lat)
-    upper = max(float(np.nanpercentile(values, 98)), 0.01)
+    upper = max(float(np.nanpercentile(values, 98)), 0.01) if vmax is None else max(float(vmax), 0.01)
     mesh = ax.pcolormesh(
         x, y, values, cmap="magma", vmin=0, vmax=upper,
         shading="auto", rasterized=True, transform=ccrs.PlateCarree(),
     )
     bar = fig.colorbar(mesh, ax=ax, orientation="horizontal", pad=.08, shrink=.82)
+    bar.set_label(unit)
+    ax.set_title(title, fontsize=12, pad=10)
+    fig.tight_layout()
+    return fig
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_pattern_clusters(run_date, selected_run, forecast_step):
+    """Cluster 50 ENS members by combined Z500 and MSLP patterns."""
+    client = Client(source="ecmwf", model="ifs", resol="0p25")
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        msl_path = folder / "ens_msl.grib2"
+        z_path = folder / "ens_z500.grib2"
+        common = dict(
+            date=run_date, time=selected_run, stream="enfo", type="ef",
+            step=forecast_step, number=list(range(1, 51)),
+        )
+        client.retrieve(**common, param="msl", levtype="sfc", target=str(msl_path))
+        client.retrieve(**common, param="gh", levtype="pl", levelist=500, target=str(z_path))
+
+        def read_members(path, short_name, level=None):
+            filters = {"shortName": short_name}
+            if level is not None:
+                filters.update({"typeOfLevel": "isobaricInhPa", "level": level})
+            ds = cfgrib.open_dataset(
+                str(path), backend_kwargs={"filter_by_keys": filters, "indexpath": ""}
+            )
+            try:
+                da = crop_and_thin(ds[short_name])
+                if "number" not in da.dims:
+                    raise ValueError(f"Ensemble-Mitgliedsdimension fehlt für {short_name}.")
+                da = da.transpose("number", "latitude", "longitude")
+                return (
+                    da.values.astype(np.float32, copy=True),
+                    da.latitude.values,
+                    da.longitude.values,
+                )
+            finally:
+                ds.close()
+
+        msl, lat, lon = read_members(msl_path, "msl")
+        z500, _, _ = read_members(z_path, "gh", 500)
+        msl = msl / 100.0
+        z500 = z500 / 9.80665
+
+        # Cluster on coarser 1-degree samples to keep the mobile-friendly
+        # calculation light; composites retain the full 0.5-degree fields.
+        msl_sample = msl[:, ::2, ::2]
+        z_sample = z500[:, ::2, ::2]
+        lat_sample = lat[::2]
+        weights = np.sqrt(np.clip(np.cos(np.deg2rad(lat_sample)), 0.1, 1.0))[None, :, None]
+
+        def standardize_members(field):
+            mean = np.nanmean(field, axis=0, keepdims=True)
+            std = np.nanstd(field, axis=0, keepdims=True)
+            anomaly = (field - mean) / np.maximum(std, 0.25 if field is msl_sample else 2.0)
+            anomaly = np.nan_to_num(anomaly, nan=0.0, posinf=0.0, neginf=0.0)
+            return (anomaly * weights).reshape(field.shape[0], -1)
+
+        features = np.concatenate(
+            [standardize_members(msl_sample), standardize_members(z_sample)], axis=1
+        )
+        # Deterministic k-means with fixed seed; labels are neutral clusters,
+        # not hand-assigned meteorological regime names.
+        rng = np.random.default_rng(42)
+        k = 4
+        centers = [features[rng.integers(features.shape[0])]]
+        for _ in range(1, k):
+            distances = np.min(
+                np.stack([np.sum((features - center) ** 2, axis=1) for center in centers]),
+                axis=0,
+            )
+            probabilities = distances / max(float(np.sum(distances)), 1e-12)
+            centers.append(features[rng.choice(features.shape[0], p=probabilities)])
+        centers = np.stack(centers).copy()
+        labels = np.zeros(features.shape[0], dtype=int)
+        for _ in range(30):
+            distances = np.sum((features[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+            new_labels = np.argmin(distances, axis=1)
+            if np.array_equal(new_labels, labels) and _ > 0:
+                break
+            labels = new_labels
+            for cluster in range(k):
+                members = features[labels == cluster]
+                if len(members):
+                    centers[cluster] = members.mean(axis=0)
+
+        clusters = []
+        for cluster in range(k):
+            indices = np.where(labels == cluster)[0]
+            if len(indices):
+                clusters.append({
+                    "label": cluster + 1,
+                    "count": int(len(indices)),
+                    "percent": float(len(indices) / len(labels) * 100),
+                    "msl": np.nanmean(msl[indices], axis=0),
+                    "z500": np.nanmean(z500[indices], axis=0),
+                })
+        clusters.sort(key=lambda item: item["count"], reverse=True)
+        return {"lat": lat, "lon": lon, "clusters": clusters, "members": int(len(labels))}
+
+
+def make_cluster_map(lat, lon, values, title, unit, kind):
+    fig = plt.figure(figsize=(9.2, 5.4), dpi=85)
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent(AREA, crs=ccrs.PlateCarree())
+    ax.add_feature(cfeature.LAND, facecolor="#e8edf2", zorder=0)
+    ax.add_feature(cfeature.OCEAN, facecolor="#f8fafc", zorder=0)
+    ax.coastlines(resolution="110m", linewidth=.65, color="#263445")
+    ax.add_feature(cfeature.BORDERS, linewidth=.3, edgecolor="#64748b")
+    x, y = np.meshgrid(lon, lat)
+    if kind == "z500":
+        levels = np.arange(4800, 6001, 60)
+        filled = ax.contourf(x, y, values, levels=levels, cmap="Spectral_r",
+                             extend="both", transform=ccrs.PlateCarree())
+        lines = ax.contour(x, y, values, levels=levels, colors="#263445",
+                           linewidths=.45, transform=ccrs.PlateCarree())
+        ax.clabel(lines, inline=True, fontsize=6, fmt="%d")
+    else:
+        lo = np.floor(np.nanmin(values) / 4) * 4
+        hi = np.ceil(np.nanmax(values) / 4) * 4 + 4
+        levels = np.arange(lo, hi, 4)
+        filled = ax.contourf(x, y, values, levels=levels, cmap="coolwarm",
+                             alpha=.3, extend="both", transform=ccrs.PlateCarree())
+        lines = ax.contour(x, y, values, levels=levels, colors="#172b4d",
+                           linewidths=.55, transform=ccrs.PlateCarree())
+        ax.clabel(lines, inline=True, fontsize=6, fmt="%d")
+    bar = fig.colorbar(filled, ax=ax, orientation="horizontal", pad=.08, shrink=.82)
     bar.set_label(unit)
     ax.set_title(title, fontsize=12, pad=10)
     fig.tight_layout()
@@ -541,15 +670,88 @@ try:
                 key="timeline_map_step",
             )
             map_index = timeline["steps"].index(map_step)
+            shared_vmax = max(
+                float(np.nanpercentile(timeline["spread_fields"], 98)),
+                0.01,
+            )
             fig = make_fast_spread_map(
                 timeline["lat"],
                 timeline["lon"],
                 timeline["spread_fields"][map_index],
                 f"ECMWF ENS · {timeline_variable} · Streuung +{map_step} h",
                 timeline["unit"],
+                vmax=shared_vmax,
             )
             st.pyplot(fig, use_container_width=True, dpi=80)
             plt.close(fig)
+
+            st.caption(
+                f"Gemeinsame Farbskala für alle sechs Zeitpunkte: 0 bis "
+                f"{shared_vmax:.2f} {timeline['unit']} (98. Perzentil über alle Karten)."
+            )
+
+    st.divider()
+    st.subheader("Großwetterlagen-Cluster · ECMWF ENS")
+    st.write(
+        "Die 50 Ensemble-Mitglieder werden anhand ihrer kombinierten MSLP- und "
+        "Z500-Muster in vier mathematische Gruppen eingeteilt. Für jede Gruppe "
+        "zeigen wir den mittleren Bodendruck und das mittlere Geopotential."
+    )
+    st.caption(
+        "Die Gruppen werden datengetrieben und neutral als Cluster 1–4 bezeichnet. "
+        "Sie sind noch keine automatisch erkannten Blocking- oder Trog-Kategorien."
+    )
+    run_clusters = st.toggle(
+        "ENS-Großwetterlagen gruppieren (50 Mitglieder)",
+        value=False,
+        key="run_pattern_clusters",
+    )
+    if run_clusters:
+        if run_time not in (0, 12):
+            st.warning("Die Clusteranalyse ist zunächst für die 00- und 12-UTC-Läufe verfügbar.")
+        else:
+            with st.spinner(
+                f"Analysiere 50 ENS-Mitglieder für MSLP und Z500 bei +{step} h …"
+            ):
+                pattern_data = load_pattern_clusters(data["date"], run_time, step)
+            st.caption(
+                f"ECMWF ENS · {data['date']} · {run_time:02d} UTC · +{step} h "
+                f"| {pattern_data['members']} Mitglieder · vier Cluster"
+            )
+            options = [
+                f"Cluster {item['label']} · {item['count']} Mitglieder ({item['percent']:.0f}%)"
+                for item in pattern_data["clusters"]
+            ]
+            selected_cluster = st.selectbox(
+                "Szenario-Gruppe", options, key="selected_pattern_cluster"
+            )
+            selected_index = options.index(selected_cluster)
+            cluster = pattern_data["clusters"][selected_index]
+            c1, c2 = st.columns(2)
+            c1.metric("Mitglieder in dieser Gruppe", f"{cluster['count']} / 50")
+            c2.metric("Anteil am Ensemble", f"{cluster['percent']:.1f}%")
+            cluster_tabs = st.tabs(["Z500 · Höhenmuster", "MSLP · Bodendruckmuster"])
+            with cluster_tabs[0]:
+                fig = make_cluster_map(
+                    pattern_data["lat"], pattern_data["lon"], cluster["z500"],
+                    f"ENS Cluster {cluster['label']} · Z500-Mittel · +{step} h",
+                    "gpm", "z500",
+                )
+                st.pyplot(fig, use_container_width=True, dpi=85)
+                plt.close(fig)
+            with cluster_tabs[1]:
+                fig = make_cluster_map(
+                    pattern_data["lat"], pattern_data["lon"], cluster["msl"],
+                    f"ENS Cluster {cluster['label']} · MSLP-Mittel · +{step} h",
+                    "hPa", "msl",
+                )
+                st.pyplot(fig, use_container_width=True, dpi=85)
+                plt.close(fig)
+            st.caption(
+                "Die Cluster zeigen Ähnlichkeiten der großräumigen Druck- und Höhenmuster "
+                "zum ausgewählten Vorhersagezeitpunkt. Die Mitgliedszahlen sind keine "
+                "Wahrscheinlichkeiten für objektiv definierte Wetterlagentypen."
+            )
 except Exception as exc:
     st.error(
         "Die angeforderte ECMWF-Kombination aus Modelllauf und Vorhersageschritt "
@@ -567,7 +769,11 @@ with st.expander("Datenquelle und Methode"):
         "Kelvin in °C umgerechnet. Die Felder werden auf 0,5° ausgedünnt und auf "
         "Europa/Nordatlantik begrenzt. Ensemble-Streuung ist die Standardabweichung "
         "der 50 perturbed members; das operationelle deterministische Modell ist "
-        "nicht Teil dieser Berechnung. Die zeitliche Streuungsanalyse berechnet "
+        "nicht Teil dieser Berechnung. Für alle sechs Streuungskarten wird eine gemeinsame "
+        "Farbskala bis zum 98. Perzentil des gesamten Zeitraums verwendet. Die "
+        "Clusteranalyse gruppiert ENS-Mitglieder anhand standardisierter MSLP- und "
+        "Z500-Felder mit k-means (vier neutrale Cluster); die Musterkarten zeigen "
+        "die jeweiligen Cluster-Mittel. Die zeitliche Streuungsanalyse berechnet "
         "für +24, +48, +72, +96, +120 und +144 Stunden den räumlichen Mittelwert "
         "der lokalen Standardabweichung für das Gesamtgebiet, den Nordatlantik "
         "und Europa (35–70°N)."

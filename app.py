@@ -19,12 +19,6 @@ st.markdown("""
         border-radius: 12px;
     }
     a {text-decoration: none;}
-    .model-card {
-        border: 1px solid rgba(148, 163, 184, 0.25);
-        border-radius: 14px;
-        padding: 16px;
-        margin-bottom: 12px;
-    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -44,7 +38,7 @@ with c1:
 with c2:
     st.metric("Hauptmodell", "ECMWF IFS")
 with c3:
-    st.metric("Vergleich", "GFS")
+    st.metric("Datenbasis", "ECMWF Open Data")
 
 st.subheader("Unsere drei Analysegrößen")
 a, b, c = st.columns(3)
@@ -59,54 +53,47 @@ with c:
     st.caption("Temperatur · Luftmassen und Advektion")
 
 st.divider()
+st.subheader("Datenbasis: offizielles ECMWF")
+st.write(
+    "Wir beziehen die Modelldaten direkt aus dem offiziellen ECMWF-Open-Data-Angebot. "
+    "Keine Open-Meteo-API und kein zwischengeschalteter Wetterdaten-Aggregator."
+)
+st.link_button("ECMWF Open Data öffnen", "https://www.ecmwf.int/en/forecasts/datasets/open-data")
+st.link_button(
+    "Technische Dokumentation: Datenabruf und GRIB2",
+    "https://confluence.ecmwf.int/display/DAC/ECMWF+open+data%3A+real-time+forecasts+from+IFS+and+AIFS",
+)
+
 st.subheader("Aktuelle Modelllage")
 st.write(
-    "ECMWF ist unser Leitmodell. GFS dient zum Gegencheck: "
-    "Wir achten besonders auf Unterschiede bei Lage, Stärke und zeitlicher Entwicklung."
+    "ECMWF IFS ist unser Ausgangspunkt. Zunächst konzentrieren wir uns auf "
+    "MSLP, Z500 und T850. Ensemble-Daten und ein Vergleich mit weiteren Modellen "
+    "kommen anschließend hinzu."
 )
-
-model = st.radio(
-    "Modell auswählen",
-    ["ECMWF IFS · Hauptmodell", "GFS · Vergleichsmodell"],
-    horizontal=True,
-    label_visibility="collapsed",
-)
-parameter = st.selectbox("Analysegröße", ["MSLP · Bodendruck", "Z500 · 500 hPa", "T850 · Temperatur 850 hPa"])
-st.caption(
-    "Die Modellkarten werden aktuell noch beim jeweiligen Anbieter geöffnet. "
-    "Die direkte Einbindung eigener Karten aus den Modelldaten ist der nächste Entwicklungsschritt."
-)
-
-if model.startswith("ECMWF"):
-    st.markdown("**ECMWF IFS – Modellkarten**")
-    st.link_button("ECMWF Charts öffnen", "https://charts.ecmwf.int/")
-    st.caption("Offizielle ECMWF-Karten und Vorhersageprodukte.")
-else:
-    st.markdown("**GFS – Modellkarten**")
-    st.link_button("GFS Europa-Karten öffnen", "https://hebweather.net/europe/")
-    st.caption("GFS-Karten für Europa mit auswählbaren Höhen- und Bodendruckprodukten.")
-
-with st.expander("Weitere Kartenquellen"):
-    st.markdown(
-        "- [Wetterzentrale – Modellkarten](https://www.wetterzentrale.de/)\n"
-        "- [ECMWF – Charts](https://charts.ecmwf.int/)\n"
-        "- [GFS – Europa-Karten](https://hebweather.net/europe/)\n"
-        "- [DWD – Open Data](https://opendata.dwd.de/)"
-    )
 
 st.info(
-    "**Aktueller Entwicklungsstand:** MeteoOST verlinkt die Modellkarten der Anbieter. "
-    "Eigene, flächige Karten und ein direkter Modellvergleich sind noch nicht integriert. "
-    "Wir bauen diese Funktionen schrittweise auf und kennzeichnen Datenquelle und Modelllauf."
+    "**Aktueller Entwicklungsstand:** Die Seite zeigt noch keine selbst gerenderten "
+    "ECMWF-Karten. Im nächsten Schritt binden wir die offiziellen GRIB2-Dateien ein, "
+    "lesen die benötigten Felder aus und erzeugen daraus eigene Karten für Europa "
+    "und den Nordatlantik."
 )
+
+with st.expander("Wichtige Hinweise zu den offenen ECMWF-Daten"):
+    st.write(
+        "ECMWF stellt einen Teil der Echtzeit-Prognosedaten von IFS und AIFS kostenlos "
+        "als Open Data bereit. Die Daten liegen im GRIB2-Format vor. Das Open-Data-Angebot "
+        "ist ein begrenzter Datenausschnitt und kein vollständiges Archiv: Es umfasst nur "
+        "die jüngsten Modellläufe. ECMWF begrenzt außerdem die gleichzeitigen Zugriffe "
+        "zum Schutz des Betriebs. Für einen zuverlässigen Abruf prüfen wir deshalb auch "
+        "die von ECMWF dokumentierten Cloud-Spiegel."
+    )
 
 with st.expander("Projektidee und Arbeitsweise"):
     st.write(
         "MeteoOST untersucht großräumige Wetterlagen über Europa und dem Nordatlantik. "
-        "Im Mittelpunkt stehen MSLP, Z500 und T850. Wir vergleichen ECMWF IFS und GFS, "
-        "verfolgen die zeitliche Entwicklung und ergänzen später Ensemble- sowie historische "
-        "Ähnlichkeitsanalysen. Ziel ist eine überprüfbare Verbesserung der Einschätzung "
-        "großräumiger Entwicklungen – nicht eine lokale Wetter-App."
+        "Im Mittelpunkt stehen MSLP, Z500 und T850. Wir verfolgen die zeitliche Entwicklung "
+        "der Felder, vergleichen später Modellläufe und Ensembles und prüfen historische "
+        "Ähnlichkeiten mit unabhängigen Daten."
     )
 
-st.caption("MeteoOST · Experimentelle Großwetterlagenanalyse")
+st.caption("MeteoOST · Experimentelle Großwetterlagenanalyse · Datenquelle: ECMWF")

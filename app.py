@@ -26,7 +26,7 @@ title_col, version_col = st.columns([5, 1])
 with title_col:
     st.title("🌍 MeteoOST")
 with version_col:
-    st.markdown('<div class="version-tag">Test 6</div>', unsafe_allow_html=True)
+    st.markdown('<div class="version-tag">Test 7</div>', unsafe_allow_html=True)
 
 st.markdown('<p class="intro">Großwetterlagen verstehen. Entwicklungen vergleichen. Muster finden.</p>', unsafe_allow_html=True)
 st.caption("Europa & Nordatlantik · ECMWF IFS · Offizielle ECMWF Open Data")

@@ -26,7 +26,7 @@ title_col, version_col = st.columns([5, 1])
 with title_col:
     st.title("🌍 MeteoOST")
 with version_col:
-    st.markdown('<div class="version-tag">Test 9</div>', unsafe_allow_html=True)
+    st.markdown('<div class="version-tag">Test 10</div>', unsafe_allow_html=True)
 
 st.markdown('<p class="intro">Großwetterlagen verstehen. Entwicklungen vergleichen. Muster finden.</p>', unsafe_allow_html=True)
 st.caption("Europa & Nordatlantik · ECMWF IFS · Offizielle ECMWF Open Data")
@@ -355,18 +355,32 @@ def load_pattern_clusters(run_date, selected_run, forecast_step):
                 if "number" not in da.dims:
                     raise ValueError(f"Ensemble-Mitgliedsdimension fehlt für {short_name}.")
                 da = da.transpose("number", "latitude", "longitude")
+                values = da.values.astype(np.float32, copy=True)
+                units = str(da.attrs.get("units", "")).lower().replace(" ", "")
                 return (
-                    da.values.astype(np.float32, copy=True),
+                    values,
                     da.latitude.values,
                     da.longitude.values,
+                    units,
                 )
             finally:
                 ds.close()
 
-        msl, lat, lon = read_members(msl_path, "msl")
-        z500, _, _ = read_members(z_path, "gh", 500)
+        msl, lat, lon, msl_units = read_members(msl_path, "msl")
+        z500, _, _, z_units = read_members(z_path, "gh", 500)
         msl = msl / 100.0
-        z500 = z500 / 9.80665
+
+        # ECMWF geopotential is normally m2 s-2 and must be divided by g.
+        # Some GRIB decoders expose geopotential height directly in metres.
+        z_median = float(np.nanmedian(np.abs(z500)))
+        if ("m**2s**-2" in z_units or "m^2s^-2" in z_units
+                or "m2s-2" in z_units or z_median > 20000):
+            z500 = z500 / 9.80665
+        elif z_median < 1000:
+            raise ValueError(
+                "Z500-Werte liegen unerwartet niedrig. Bitte ECMWF-ENS-"
+                "Parameter und GRIB-Einheiten prüfen."
+            )
 
         # Cluster on coarser 1-degree samples to keep the mobile-friendly
         # calculation light; composites retain the full 0.5-degree fields.
@@ -435,7 +449,20 @@ def make_cluster_map(lat, lon, values, title, unit, kind):
     ax.add_feature(cfeature.BORDERS, linewidth=.3, edgecolor="#64748b")
     x, y = np.meshgrid(lon, lat)
     if kind == "z500":
-        levels = np.arange(4800, 6001, 60)
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            raise ValueError("Für dieses ENS-Cluster sind keine gültigen Z500-Werte vorhanden.")
+        vmin = float(np.nanpercentile(finite, 2))
+        vmax = float(np.nanpercentile(finite, 98))
+        if vmax - vmin < 30:
+            center = float(np.nanmean(finite))
+            vmin, vmax = center - 60, center + 60
+        step_size = 60.0
+        lo = np.floor(vmin / step_size) * step_size
+        hi = np.ceil(vmax / step_size) * step_size
+        if hi <= lo:
+            hi = lo + step_size
+        levels = np.arange(lo, hi + step_size, step_size)
         filled = ax.contourf(x, y, values, levels=levels, cmap="Spectral_r",
                              extend="both", transform=ccrs.PlateCarree())
         lines = ax.contour(x, y, values, levels=levels, colors="#263445",
@@ -747,10 +774,14 @@ try:
                 )
                 st.pyplot(fig, use_container_width=True, dpi=85)
                 plt.close(fig)
+            z_values = cluster["z500"]
             st.caption(
-                "Die Cluster zeigen Ähnlichkeiten der großräumigen Druck- und Höhenmuster "
-                "zum ausgewählten Vorhersagezeitpunkt. Die Mitgliedszahlen sind keine "
-                "Wahrscheinlichkeiten für objektiv definierte Wetterlagentypen."
+                f"Z500-Wertebereich dieses Clusters: {np.nanmin(z_values):.0f} bis "
+                f"{np.nanmax(z_values):.0f} gpm. Die Höhenkarte verwendet automatisch "
+                "passende Konturintervalle. Die Cluster zeigen Ähnlichkeiten der "
+                "großräumigen Druck- und Höhenmuster zum ausgewählten Vorhersagezeitpunkt. "
+                "Die Mitgliedszahlen sind keine Wahrscheinlichkeiten für objektiv "
+                "definierte Wetterlagentypen."
             )
 except Exception as exc:
     st.error(

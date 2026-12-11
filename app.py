@@ -26,7 +26,7 @@ title_col, version_col = st.columns([5, 1])
 with title_col:
     st.title("🌍 MeteoOST")
 with version_col:
-    st.markdown('<div class="version-tag">Test 7</div>', unsafe_allow_html=True)
+    st.markdown('<div class="version-tag">Test 8</div>', unsafe_allow_html=True)
 
 st.markdown('<p class="intro">Großwetterlagen verstehen. Entwicklungen vergleichen. Muster finden.</p>', unsafe_allow_html=True)
 st.caption("Europa & Nordatlantik · ECMWF IFS · Offizielle ECMWF Open Data")
@@ -275,19 +275,57 @@ def load_spread_timeseries(run_date, selected_run, variable):
             if missing:
                 raise ValueError(f"Fehlende ENS-Vorhersageschritte: {missing}")
 
+            spread_fields = []
             for lead in lead_times:
-                field = spread_da.sel(step=available_steps[lead]).values
+                field = spread_da.sel(step=available_steps[lead]).values.astype(
+                    np.float32, copy=False
+                )
                 if variable == "MSLP":
                     field = field / 100.0
+                spread_fields.append(field)
                 for name, mask in masks.items():
                     selected = field[mask]
                     series[name].append(
                         float(np.nanmean(selected)) if selected.size else float("nan")
                     )
 
-            return {"steps": lead_times, "series": series, "unit": unit}
+            return {
+                "steps": lead_times,
+                "series": series,
+                "unit": unit,
+                "lat": lat,
+                "lon": lon,
+                "spread_fields": np.stack(spread_fields, axis=0),
+            }
         finally:
             ds.close()
+
+
+def make_fast_spread_map(lat, lon, values, title, unit):
+    """Fast raster-style spread map; pcolormesh avoids expensive contour generation."""
+    fig = plt.figure(figsize=(9.2, 5.4), dpi=80)
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent(AREA, crs=ccrs.PlateCarree())
+    ax.add_feature(cfeature.LAND, facecolor="#e8edf2", zorder=0)
+    ax.add_feature(cfeature.OCEAN, facecolor="#f8fafc", zorder=0)
+    ax.coastlines(resolution="110m", linewidth=.65, color="#263445")
+    ax.add_feature(cfeature.BORDERS, linewidth=.3, edgecolor="#64748b")
+    grid = ax.gridlines(draw_labels=True, linewidth=.3, color="#64748b",
+                        alpha=.4, linestyle="--")
+    grid.top_labels = False
+    grid.right_labels = False
+
+    x, y = np.meshgrid(lon, lat)
+    upper = max(float(np.nanpercentile(values, 98)), 0.01)
+    mesh = ax.pcolormesh(
+        x, y, values, cmap="magma", vmin=0, vmax=upper,
+        shading="auto", rasterized=True, transform=ccrs.PlateCarree(),
+    )
+    bar = fig.colorbar(mesh, ax=ax, orientation="horizontal", pad=.08, shrink=.82)
+    bar.set_label(unit)
+    ax.set_title(title, fontsize=12, pad=10)
+    fig.tight_layout()
+    return fig
 
 
 def make_spread_timeseries_plot(data, variable):
@@ -487,6 +525,31 @@ try:
                 "für die typische lokale Streuung, nicht für die räumliche "
                 "Verlagerung ganzer Wetterlagen."
             )
+
+            st.divider()
+            st.markdown("**Räumliche Verteilung der Ensemble-Streuung**")
+            st.caption(
+                "Die Karten zeigen, wo die Ensemble-Mitglieder auseinanderliegen. "
+                "Die Daten für alle sechs Zeitpunkte sind bereits gemeinsam geladen; "
+                "hier wird jeweils nur die ausgewählte Karte gezeichnet."
+            )
+            map_step = st.select_slider(
+                "Kartenzeitpunkt",
+                options=timeline["steps"],
+                value=72,
+                format_func=lambda hours: f"+{hours} h",
+                key="timeline_map_step",
+            )
+            map_index = timeline["steps"].index(map_step)
+            fig = make_fast_spread_map(
+                timeline["lat"],
+                timeline["lon"],
+                timeline["spread_fields"][map_index],
+                f"ECMWF ENS · {timeline_variable} · Streuung +{map_step} h",
+                timeline["unit"],
+            )
+            st.pyplot(fig, use_container_width=True, dpi=80)
+            plt.close(fig)
 except Exception as exc:
     st.error(
         "Die angeforderte ECMWF-Kombination aus Modelllauf und Vorhersageschritt "

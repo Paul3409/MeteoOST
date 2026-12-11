@@ -1,99 +1,146 @@
+import tempfile
+from pathlib import Path
+
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cfgrib
+import matplotlib.pyplot as plt
+import numpy as np
 import streamlit as st
+from ecmwf.opendata import Client
 
-st.set_page_config(
-    page_title="MeteoOST | Großwetterlagen",
-    page_icon="🌍",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
-
+st.set_page_config(page_title="MeteoOST | Großwetterlagen", page_icon="🌍", layout="wide")
 st.markdown("""
 <style>
-    .block-container {max-width: 1180px; padding-top: 1.4rem; padding-bottom: 3rem;}
-    h1 {letter-spacing: -0.04em;}
-    .intro {font-size: 1.05rem; color: #94a3b8;}
-    div[data-testid="stMetric"] {
-        background: rgba(148, 163, 184, 0.10);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        padding: 14px;
-        border-radius: 12px;
-    }
-    a {text-decoration: none;}
+.block-container {max-width:1180px;padding-top:1.2rem;padding-bottom:3rem}
+h1 {letter-spacing:-.04em}
+.intro {font-size:1.02rem;color:#94a3b8}
+div[data-testid="stMetric"] {background:rgba(148,163,184,.10);border:1px solid rgba(148,163,184,.18);padding:12px;border-radius:12px}
 </style>
 """, unsafe_allow_html=True)
 
+AREA = [-60, 40, 20, 75]
 st.title("🌍 MeteoOST")
-st.markdown(
-    '<p class="intro">Großwetterlagen verstehen. Entwicklungen vergleichen. Muster finden.</p>',
-    unsafe_allow_html=True,
-)
+st.markdown('<p class="intro">Großwetterlagen verstehen. Entwicklungen vergleichen. Muster finden.</p>', unsafe_allow_html=True)
+st.caption("Europa & Nordatlantik · ECMWF IFS · Offizielle ECMWF Open Data")
 st.divider()
+st.subheader("Aktuelle ECMWF-Modelllage")
+st.write("Eigene Karten aus originalen ECMWF-IFS-Daten für Europa und den Nordatlantik.")
 
-st.subheader("Unser Analysegebiet")
-st.write("Europa und der Nordatlantik – mit Blick auf die großräumige atmosphärische Entwicklung.")
+step = st.selectbox("Vorhersage ab Modellstart", [24, 48, 72, 96, 120, 144, 168], index=2, format_func=lambda h: f"+{h} Stunden")
+c1, c2 = st.columns(2)
+c1.metric("Hauptmodell", "ECMWF IFS")
+c2.metric("Quelldaten", "0,25° · GRIB2")
 
-c1, c2, c3 = st.columns(3)
-with c1:
-    st.metric("Schwerpunkt", "Europa")
-with c2:
-    st.metric("Hauptmodell", "ECMWF IFS")
-with c3:
-    st.metric("Datenbasis", "ECMWF Open Data")
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_fields(forecast_step):
+    client = Client(source="ecmwf", model="ifs", resol="0p25")
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        files = {name: folder / f"{name}.grib2" for name in ("msl", "z500", "t850")}
+        run = client.retrieve(stream="oper", type="fc", step=forecast_step,
+                              param="msl", levtype="sfc", target=str(files["msl"]))
+        run_date = run.datetime.strftime("%Y%m%d")
+        run_time = run.datetime.hour
+        common = dict(date=run_date, time=run_time, stream="oper", type="fc", step=forecast_step)
+        client.retrieve(**common, param="z", levtype="pl", levelist=500, target=str(files["z500"]))
+        client.retrieve(**common, param="t", levtype="pl", levelist=850, target=str(files["t850"]))
 
-st.subheader("Unsere drei Analysegrößen")
-a, b, c = st.columns(3)
-with a:
-    st.markdown("**MSLP**")
-    st.caption("Bodendruck · Hochs, Tiefs und Druckverteilung")
-with b:
-    st.markdown("**Z500**")
-    st.caption("Geopotential · Tröge, Rücken und Blocking")
-with c:
-    st.markdown("**T850**")
-    st.caption("Temperatur · Luftmassen und Advektion")
+        def extract(path, short_name, level=None):
+            filters = {"shortName": short_name}
+            if level is not None:
+                filters.update({"typeOfLevel": "isobaricInhPa", "level": level})
+            ds = cfgrib.open_dataset(str(path), backend_kwargs={"filter_by_keys": filters, "indexpath": ""})
+            try:
+                da = ds[short_name].squeeze(drop=True)
+                da = da.assign_coords(longitude=((da.longitude + 180) % 360) - 180).sortby("longitude")
+                lats = da.latitude.values
+                da = da.sel(latitude=slice(75, 20) if lats[0] > lats[-1] else slice(20, 75),
+                            longitude=slice(-60, 40))
+                da = da.isel(latitude=slice(None, None, 2), longitude=slice(None, None, 2))
+                return da.latitude.values, da.longitude.values, da.values
+            finally:
+                ds.close()
 
-st.divider()
-st.subheader("Datenbasis: offizielles ECMWF")
-st.write(
-    "Wir beziehen die Modelldaten direkt aus dem offiziellen ECMWF-Open-Data-Angebot. "
-    "Keine Open-Meteo-API und kein zwischengeschalteter Wetterdaten-Aggregator."
-)
-st.link_button("ECMWF Open Data öffnen", "https://www.ecmwf.int/en/forecasts/datasets/open-data")
-st.link_button(
-    "Technische Dokumentation: Datenabruf und GRIB2",
-    "https://confluence.ecmwf.int/display/DAC/ECMWF+open+data%3A+real-time+forecasts+from+IFS+and+AIFS",
-)
+        lat, lon, msl = extract(files["msl"], "msl")
+        _, _, z500 = extract(files["z500"], "z", 500)
+        _, _, t850 = extract(files["t850"], "t", 850)
+        return {
+            "date": run_date, "time": run_time, "step": forecast_step,
+            "lat": lat, "lon": lon,
+            "msl": msl / 100.0,
+            "z500": z500 / 9.80665,
+            "t850": t850 - 273.15,
+        }
 
-st.subheader("Aktuelle Modelllage")
-st.write(
-    "ECMWF IFS ist unser Ausgangspunkt. Zunächst konzentrieren wir uns auf "
-    "MSLP, Z500 und T850. Ensemble-Daten und ein Vergleich mit weiteren Modellen "
-    "kommen anschließend hinzu."
-)
+def make_map(lat, lon, values, title, unit, kind):
+    fig = plt.figure(figsize=(10, 6.2))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent(AREA, crs=ccrs.PlateCarree())
+    ax.add_feature(cfeature.LAND, facecolor="#e8edf2", zorder=0)
+    ax.add_feature(cfeature.OCEAN, facecolor="#f8fafc", zorder=0)
+    ax.coastlines(resolution="110m", linewidth=.75, color="#263445")
+    ax.add_feature(cfeature.BORDERS, linewidth=.35, edgecolor="#64748b")
+    grid = ax.gridlines(draw_labels=True, linewidth=.35, color="#64748b", alpha=.45, linestyle="--")
+    grid.top_labels = False
+    grid.right_labels = False
+    x, y = np.meshgrid(lon, lat)
 
-st.info(
-    "**Aktueller Entwicklungsstand:** Die Seite zeigt noch keine selbst gerenderten "
-    "ECMWF-Karten. Im nächsten Schritt binden wir die offiziellen GRIB2-Dateien ein, "
-    "lesen die benötigten Felder aus und erzeugen daraus eigene Karten für Europa "
-    "und den Nordatlantik."
-)
+    if kind == "msl":
+        lo = np.floor(np.nanmin(values) / 4) * 4
+        hi = np.ceil(np.nanmax(values) / 4) * 4 + 4
+        levels = np.arange(lo, hi, 4)
+        filled = ax.contourf(x, y, values, levels=levels, cmap="coolwarm", alpha=.22,
+                             extend="both", transform=ccrs.PlateCarree())
+        lines = ax.contour(x, y, values, levels=levels, colors="#172b4d", linewidths=.9,
+                           transform=ccrs.PlateCarree())
+        ax.clabel(lines, inline=True, fontsize=8, fmt="%d")
+    elif kind == "z500":
+        levels = np.arange(4800, 6001, 60)
+        filled = ax.contourf(x, y, values, levels=levels, cmap="Spectral_r", extend="both",
+                             transform=ccrs.PlateCarree())
+        lines = ax.contour(x, y, values, levels=levels, colors="#263445", linewidths=.55,
+                           transform=ccrs.PlateCarree())
+        ax.clabel(lines, inline=True, fontsize=7, fmt="%d")
+    else:
+        levels = np.arange(-30, 33, 3)
+        filled = ax.contourf(x, y, values, levels=levels, cmap="coolwarm", extend="both",
+                             transform=ccrs.PlateCarree())
+        ax.contour(x, y, values, levels=levels, colors="#263445", linewidths=.35,
+                   alpha=.55, transform=ccrs.PlateCarree())
 
-with st.expander("Wichtige Hinweise zu den offenen ECMWF-Daten"):
-    st.write(
-        "ECMWF stellt einen Teil der Echtzeit-Prognosedaten von IFS und AIFS kostenlos "
-        "als Open Data bereit. Die Daten liegen im GRIB2-Format vor. Das Open-Data-Angebot "
-        "ist ein begrenzter Datenausschnitt und kein vollständiges Archiv: Es umfasst nur "
-        "die jüngsten Modellläufe. ECMWF begrenzt außerdem die gleichzeitigen Zugriffe "
-        "zum Schutz des Betriebs. Für einen zuverlässigen Abruf prüfen wir deshalb auch "
-        "die von ECMWF dokumentierten Cloud-Spiegel."
-    )
+    bar = fig.colorbar(filled, ax=ax, orientation="horizontal", pad=.08, shrink=.82)
+    bar.set_label(unit)
+    ax.set_title(title, fontsize=13, pad=12)
+    fig.tight_layout()
+    return fig
 
-with st.expander("Projektidee und Arbeitsweise"):
-    st.write(
-        "MeteoOST untersucht großräumige Wetterlagen über Europa und dem Nordatlantik. "
-        "Im Mittelpunkt stehen MSLP, Z500 und T850. Wir verfolgen die zeitliche Entwicklung "
-        "der Felder, vergleichen später Modellläufe und Ensembles und prüfen historische "
-        "Ähnlichkeiten mit unabhängigen Daten."
-    )
+if st.button("ECMWF-Karten laden / aktualisieren", type="primary", use_container_width=True):
+    st.cache_data.clear()
 
+try:
+    with st.spinner("Lade Originaldaten direkt vom ECMWF-Open-Data-Portal …"):
+        data = load_fields(step)
+    st.caption(f"Modelllauf: {data['date']} · {data['time']:02d} UTC | Prognose: +{step} h | ECMWF IFS")
+    tabs = st.tabs(["MSLP · Bodendruck", "Z500 · 500 hPa", "T850 · 850 hPa"])
+    specs = [
+        ("msl", "ECMWF IFS · MSLP", "hPa", "msl", "Mittlerer Meeresspiegeldruck. Isobarenabstand 4 hPa."),
+        ("z500", "ECMWF IFS · Geopotential 500 hPa", "Geopotentialhöhe (gpm)", "z500", "Geopotentialhöhe auf 500 hPa."),
+        ("t850", "ECMWF IFS · Temperatur 850 hPa", "°C", "t850", "Temperatur auf 850 hPa in °C."),
+    ]
+    for tab, (key, title, unit, kind, note) in zip(tabs, specs):
+        with tab:
+            fig = make_map(data["lat"], data["lon"], data[key], f"{title} · +{step} h", unit, kind)
+            st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
+            st.caption(note)
+    st.success("ECMWF-Modellfelder erfolgreich geladen.")
+except Exception as exc:
+    st.error("ECMWF-Daten konnten gerade nicht geladen oder verarbeitet werden. Bitte später erneut versuchen.")
+    st.code(str(exc))
+    st.info("Es gibt keinen Fallback auf Open-Meteo oder andere Wetterdaten-Aggregatoren.")
+
+with st.expander("Datenquelle und Methode"):
+    st.write("Quelle: ECMWF Open Data, IFS, 0,25°, Stream oper. MSLP (sfc), Geopotential (500 hPa) und Temperatur (850 hPa) werden als GRIB2 geladen. Die Darstellung wird auf 0,5° ausgedünnt und auf Europa/Nordatlantik begrenzt. Umrechnungen: MSLP Pa → hPa, Geopotential m²/s² → geopotentielle Meter, Temperatur K → °C.")
+    st.markdown("[ECMWF Open Data – technische Dokumentation](https://confluence.ecmwf.int/spaces/DAC/pages/272310539/ECMWF+open+data+real-time+forecasts+from+IFS+and+AIFS)")
 st.caption("MeteoOST · Experimentelle Großwetterlagenanalyse · Datenquelle: ECMWF")

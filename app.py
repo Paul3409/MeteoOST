@@ -207,15 +207,87 @@ def regional_spread_means(spread, lat, lon):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_spread_timeseries(run_date, selected_run, variable):
-    """Load six ECMWF ENS lead times and summarize regional gridpoint spread."""
+    """Retrieve six ENS lead times in one multi-step request and summarize spread."""
     lead_times = [24, 48, 72, 96, 120, 144]
-    series = {name: [] for name in ("Gesamtgebiet", "Nordatlantik", "Europa")}
-    for lead in lead_times:
-        ens = load_ensemble(run_date, selected_run, lead, variable)
-        regional = regional_spread_means(ens["spread"], ens["lat"], ens["lon"])
-        for name in series:
-            series[name].append(regional[name])
-    return {"steps": lead_times, "series": series, "unit": ens["unit"]}
+    settings = {
+        "MSLP": ("msl", "sfc", None, 1.0 / 100.0, "hPa"),
+        "Z500": ("gh", "pl", 500, 1.0, "gpm"),
+    }
+    short_name, level_type, level, factor, unit = settings[variable]
+    client = Client(source="ecmwf", model="ifs", resol="0p25")
+
+    with tempfile.TemporaryDirectory() as folder:
+        target = Path(folder) / "ensemble_timeseries.grib2"
+        request = dict(
+            date=run_date,
+            time=selected_run,
+            stream="enfo",
+            type="ef",
+            step=lead_times,
+            param=short_name,
+            levtype=level_type,
+            number=list(range(1, 51)),
+            target=str(target),
+        )
+        if level is not None:
+            request["levelist"] = level
+
+        # A list of steps lets ecmwf-opendata group the retrieval and minimize
+        # HTTP requests instead of downloading six forecast times separately.
+        client.retrieve(**request)
+
+        filters = {"shortName": short_name}
+        if level is not None:
+            filters.update({"typeOfLevel": "isobaricInhPa", "level": level})
+        ds = cfgrib.open_dataset(
+            str(target), backend_kwargs={"filter_by_keys": filters, "indexpath": ""}
+        )
+        try:
+            da = ds[short_name]
+            if "number" not in da.dims or "step" not in da.dims:
+                raise ValueError(
+                    "Die ECMWF-Datei enthält nicht die erwarteten Dimensionen "
+                    "'number' und 'step'."
+                )
+            da = crop_and_thin(da)
+            spread_da = da.std(dim="number", skipna=True, ddof=0)
+            lat = spread_da.latitude.values
+            lon = spread_da.longitude.values
+            x, y = np.meshgrid(lon, lat)
+
+            series = {name: [] for name in ("Gesamtgebiet", "Nordatlantik", "Europa")}
+            masks = {
+                "Gesamtgebiet": (y >= 35) & (y <= 70) & (x >= -60) & (x <= 40),
+                "Nordatlantik": (y >= 35) & (y <= 70) & (x >= -60) & (x < -10),
+                "Europa": (y >= 35) & (y <= 70) & (x >= -10) & (x <= 40),
+            }
+
+            step_values = spread_da.step.values
+            def step_to_hours(value):
+                if isinstance(value, np.timedelta64):
+                    return int(value / np.timedelta64(1, "h"))
+                if hasattr(value, "total_seconds"):
+                    return int(value.total_seconds() / 3600)
+                return int(value)
+
+            available_steps = {step_to_hours(value): value for value in step_values}
+            missing = [lead for lead in lead_times if lead not in available_steps]
+            if missing:
+                raise ValueError(f"Fehlende ENS-Vorhersageschritte: {missing}")
+
+            for lead in lead_times:
+                field = spread_da.sel(step=available_steps[lead]).values
+                if variable == "MSLP":
+                    field = field / 100.0
+                for name, mask in masks.items():
+                    selected = field[mask]
+                    series[name].append(
+                        float(np.nanmean(selected)) if selected.size else float("nan")
+                    )
+
+            return {"steps": lead_times, "series": series, "unit": unit}
+        finally:
+            ds.close()
 
 
 def make_spread_timeseries_plot(data, variable):
@@ -401,7 +473,7 @@ try:
                 "Jeder Zeitpunkt verwendet bis zu 50 originale ECMWF-ENS-Mitglieder."
             )
             with st.spinner(
-                f"Berechne ENS-Streuung für {timeline_variable} von +24 bis +144 h …"
+                f"Berechne ENS-Streuung für {timeline_variable} von +24 bis +144 h … (Sammelabruf)"
             ):
                 timeline = load_spread_timeseries(
                     data["date"], run_time, timeline_variable

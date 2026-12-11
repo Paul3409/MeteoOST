@@ -26,7 +26,7 @@ title_col, version_col = st.columns([5, 1])
 with title_col:
     st.title("🌍 MeteoOST")
 with version_col:
-    st.markdown('<div class="version-tag">Test 5</div>', unsafe_allow_html=True)
+    st.markdown('<div class="version-tag">Test 6</div>', unsafe_allow_html=True)
 
 st.markdown('<p class="intro">Großwetterlagen verstehen. Entwicklungen vergleichen. Muster finden.</p>', unsafe_allow_html=True)
 st.caption("Europa & Nordatlantik · ECMWF IFS · Offizielle ECMWF Open Data")
@@ -188,6 +188,49 @@ def load_ensemble(run_date, selected_run, forecast_step, variable):
             ds.close()
 
 
+
+def regional_spread_means(spread, lat, lon):
+    """Area-average gridpoint standard deviation for the full domain and two sectors."""
+    x, y = np.meshgrid(lon, lat)
+    base = (y >= 35) & (y <= 70)
+    masks = {
+        "Gesamtgebiet": base & (x >= -60) & (x <= 40),
+        "Nordatlantik": base & (x >= -60) & (x < -10),
+        "Europa": base & (x >= -10) & (x <= 40),
+    }
+    result = {}
+    for name, mask in masks.items():
+        selected = spread[mask]
+        result[name] = float(np.nanmean(selected)) if selected.size else float("nan")
+    return result
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_spread_timeseries(run_date, selected_run, variable):
+    """Load six ECMWF ENS lead times and summarize regional gridpoint spread."""
+    lead_times = [24, 48, 72, 96, 120, 144]
+    series = {name: [] for name in ("Gesamtgebiet", "Nordatlantik", "Europa")}
+    for lead in lead_times:
+        ens = load_ensemble(run_date, selected_run, lead, variable)
+        regional = regional_spread_means(ens["spread"], ens["lat"], ens["lon"])
+        for name in series:
+            series[name].append(regional[name])
+    return {"steps": lead_times, "series": series, "unit": ens["unit"]}
+
+
+def make_spread_timeseries_plot(data, variable):
+    fig, ax = plt.subplots(figsize=(9.5, 4.8))
+    for region, values in data["series"].items():
+        ax.plot(data["steps"], values, marker="o", linewidth=2, label=region)
+    ax.set_xlabel("Vorhersagezeitraum (Stunden)")
+    ax.set_ylabel(f"Mittlere lokale Standardabweichung ({data['unit']})")
+    ax.set_title(f"ECMWF ENS · zeitliche Streuungsentwicklung · {variable}")
+    ax.set_xticks(data["steps"])
+    ax.grid(True, alpha=.3)
+    ax.legend()
+    fig.tight_layout()
+    return fig
+
 def make_map(lat, lon, values, title, unit, kind):
     fig = plt.figure(figsize=(10, 6.2))
     ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
@@ -328,6 +371,50 @@ try:
             st.pyplot(fig, use_container_width=True)
             plt.close(fig)
             st.caption("Standardabweichung der 50 perturbed members. Größere Werte bedeuten stärkere Unterschiede zwischen den Ensemble-Lösungen.")
+
+    st.divider()
+    st.subheader("Zeitliche ENS-Entwicklung · MSLP und Z500")
+    st.write(
+        "Diese Analyse verfolgt, wie sich die mittlere lokale Ensemble-Streuung "
+        "mit zunehmender Vorhersagedauer verändert. Verglichen werden das gesamte "
+        "Analysegebiet, der Nordatlantik und Europa."
+    )
+    timeline_variable = st.selectbox(
+        "Parameter für die zeitliche Analyse",
+        ["Z500", "MSLP"],
+        key="timeline_variable",
+    )
+    show_timeline = st.toggle(
+        "Zeitliche Streuungsentwicklung berechnen",
+        value=False,
+        key="show_timeline",
+    )
+    if show_timeline:
+        if run_time not in (0, 12):
+            st.warning(
+                "Die ECMWF-ENS-Zeitreihe ist hier auf die 00- und 12-UTC-Zyklen "
+                "beschränkt. Bitte oben einen dieser Modellläufe auswählen."
+            )
+        else:
+            st.caption(
+                "Es werden sechs Vorhersagezeitpunkte (+24 bis +144 h) geladen. "
+                "Jeder Zeitpunkt verwendet bis zu 50 originale ECMWF-ENS-Mitglieder."
+            )
+            with st.spinner(
+                f"Berechne ENS-Streuung für {timeline_variable} von +24 bis +144 h …"
+            ):
+                timeline = load_spread_timeseries(
+                    data["date"], run_time, timeline_variable
+                )
+            fig = make_spread_timeseries_plot(timeline, timeline_variable)
+            st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
+            st.caption(
+                "Dargestellt ist je Region der räumliche Mittelwert der lokalen "
+                "Standardabweichung aller Ensemble-Mitglieder. Das ist ein Maß "
+                "für die typische lokale Streuung, nicht für die räumliche "
+                "Verlagerung ganzer Wetterlagen."
+            )
 except Exception as exc:
     st.error(
         "Die angeforderte ECMWF-Kombination aus Modelllauf und Vorhersageschritt "
@@ -345,7 +432,10 @@ with st.expander("Datenquelle und Methode"):
         "Kelvin in °C umgerechnet. Die Felder werden auf 0,5° ausgedünnt und auf "
         "Europa/Nordatlantik begrenzt. Ensemble-Streuung ist die Standardabweichung "
         "der 50 perturbed members; das operationelle deterministische Modell ist "
-        "nicht Teil dieser Berechnung."
+        "nicht Teil dieser Berechnung. Die zeitliche Streuungsanalyse berechnet "
+        "für +24, +48, +72, +96, +120 und +144 Stunden den räumlichen Mittelwert "
+        "der lokalen Standardabweichung für das Gesamtgebiet, den Nordatlantik "
+        "und Europa (35–70°N)."
     )
     st.markdown(
         "[ECMWF Open Data – technische Dokumentation](https://confluence.ecmwf.int/pages/viewpage.action?pageId=738043119)"

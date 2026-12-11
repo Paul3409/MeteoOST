@@ -43,7 +43,8 @@ with control2:
         step_options = list(range(0, 145, 3)) + list(range(150, 361, 6))
         resolution = "0p25"
     else:
-        step_options = list(range(0, 145, 3))
+        # The deterministic IFS 06/18 UTC Open Data runs currently extend to +90 h.
+        step_options = list(range(0, 91, 3))
         resolution = "0p4"
     step = st.selectbox("Vorhersage ab Modellstart", step_options,
                         index=step_options.index(72),

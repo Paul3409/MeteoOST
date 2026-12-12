@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
@@ -49,7 +50,14 @@ if load_clicked:
         progress.progress(min(1.0, max(0.0, fraction)), text=message)
     try:
         with st.spinner("DWD-Startdaten werden geprüft und geladen …"):
-            st.session_state.initial_state = load_latest_icon_initial_state(progress_callback=update_progress)
+            # Keep compatibility with environments that still have an older
+            # installed meteoost package without progress_callback.
+            loader_parameters = inspect.signature(load_latest_icon_initial_state).parameters
+            if "progress_callback" in loader_parameters:
+                st.session_state.initial_state = load_latest_icon_initial_state(progress_callback=update_progress)
+            else:
+                update_progress("Lade ICON-Startwerte … (Fortschrittsanzeige nicht verfügbar)", 0.05)
+                st.session_state.initial_state = load_latest_icon_initial_state()
         progress.progress(1.0, text="Import abgeschlossen")
         status.empty()
     except DWDDataError as exc:

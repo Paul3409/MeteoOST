@@ -36,19 +36,28 @@ with st.sidebar:
     st.write("**Datengebiet:** globales ICON-Gitter")
     load_clicked = st.button("Aktuelle ICON-Startwerte laden", type="primary", use_container_width=True)
     st.divider()
-    st.caption("Es gibt keinen Ersatzdaten-Fallback. Ist ein Pflichtfeld nicht verfügbar oder ungültig, wird der Import abgebrochen.")
+    st.caption("Keine Ersatzdaten. Verfügbarkeitsprüfung parallel; maximal drei Modellzyklen; GRIB-Decodierung mit begrenzter Parallelität.")
 
 if "initial_state" not in st.session_state:
     st.session_state.initial_state = None
 if load_clicked:
     st.session_state.initial_state = None
-    with st.spinner("Suche einen vollständigen ICON-Modelllauf und prüfe ausschließlich Startfelder …"):
-        try:
-            st.session_state.initial_state = load_latest_icon_initial_state()
-        except DWDDataError as exc:
-            st.error(str(exc))
-        except Exception as exc:
-            st.error(f"Unerwarteter Importfehler: {exc}")
+    progress = st.progress(0, text="Initialisiere DWD-Import …")
+    status = st.empty()
+    def update_progress(message, fraction):
+        status.caption(message)
+        progress.progress(min(1.0, max(0.0, fraction)), text=message)
+    try:
+        with st.spinner("DWD-Startdaten werden geprüft und geladen …"):
+            st.session_state.initial_state = load_latest_icon_initial_state(progress_callback=update_progress)
+        progress.progress(1.0, text="Import abgeschlossen")
+        status.empty()
+    except DWDDataError as exc:
+        progress.empty()
+        st.error(str(exc))
+    except Exception as exc:
+        progress.empty()
+        st.error(f"Unerwarteter Importfehler: {exc}")
 
 state: InitialState | None = st.session_state.initial_state
 if state is None:

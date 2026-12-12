@@ -237,7 +237,7 @@ def _validate_units(key: str, units: str) -> None:
         raise DWDDataError(f"Unerwartete Einheit für {key}: '{units}', erwartet: {sorted(options)}")
 
 
-def load_latest_icon_initial_state(max_runs: int = 8, max_workers: int = 1) -> InitialState:
+def load_latest_icon_initial_state(max_runs: int = 3, max_workers: int = 10, progress_callback=None) -> InitialState:
     """Download the latest complete ICON Global f000 initial state.
 
     No API aggregator, forecast lead > 0, or synthetic fallback is used.
@@ -273,9 +273,14 @@ def load_latest_icon_initial_state(max_runs: int = 8, max_workers: int = 1) -> I
                 except requests.RequestException:
                     return key, 599
 
+            status_by_key = {}
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [pool.submit(check_url, item) for item in urls.items()]
-                status_by_key = dict(future.result() for future in as_completed(futures))
+                for index, future in enumerate(as_completed(futures), start=1):
+                    key, status = future.result()
+                    status_by_key[key] = status
+                    if progress_callback:
+                        progress_callback(f'Prüfe DWD-Dateien: {index}/{len(futures)}', 0.02 + 0.18 * index / len(futures))
             missing_required = [
                 (key, status) for key, status in status_by_key.items()
                 if status != 200 and key not in OPTIONAL_FIELD_KEYS
@@ -292,6 +297,8 @@ def load_latest_icon_initial_state(max_runs: int = 8, max_workers: int = 1) -> I
             downloadable = [(key, url) for key, url in urls.items() if status_by_key.get(key) == 200]
 
             fields: dict[str, Field] = {}
+            if progress_callback:
+                progress_callback(f'Lade und dekodiere {len(downloadable)} ICON-Felder …', 0.22)
             with tempfile.TemporaryDirectory(prefix="meteooost_icon_") as temp_dir:
                 def download_and_decode(item: tuple[str, str]) -> tuple[str, Field | None]:
                     key, url = item
@@ -318,12 +325,14 @@ def load_latest_icon_initial_state(max_runs: int = 8, max_workers: int = 1) -> I
                 # rather than retaining dozens of compressed GRIB payloads in RAM.
                 with ThreadPoolExecutor(max_workers=min(max_workers, 3)) as pool:
                     futures = [pool.submit(download_and_decode, item) for item in downloadable]
-                    for future in as_completed(futures):
+                    for index, future in enumerate(as_completed(futures), start=1):
                         key, field = future.result()
                         if field is None:
                             missing_optional.append(key)
                         else:
                             fields[key] = field
+                        if progress_callback:
+                            progress_callback(f'Lade/dekodiere ICON-Felder: {index}/{len(futures)}', 0.22 + 0.70 * index / len(futures))
 
             # Several official ICON initial fields can be distributed on different
             # horizontal grids (native triangular vs. regular lat/lon). Do not
@@ -343,6 +352,8 @@ def load_latest_icon_initial_state(max_runs: int = 8, max_workers: int = 1) -> I
                         units=field.units, level_hpa=field.level_hpa,
                     )
             _validate_physical_ranges(fields)
+            if progress_callback:
+                progress_callback('Prüfe physikalische Plausibilität …', 0.96)
             return InitialState(
                 reference_time=run, fields=fields,
                 missing_optional=tuple(sorted(set(missing_optional))),
